@@ -30,6 +30,7 @@ GROQ_MODEL = "llama-3.3-70b-versatile"
 OLLAMA_URL = "http://localhost:11434/api/chat"
 OLLAMA_VISION_MODEL = "qwen2.5vl:3b"
 VOICE_NAME = "ru-RU-DmitryNeural"
+LOCAL_EDIT_PIPE = None
 
 def get_groq_key():
     if os.path.exists(KEY_FILE):
@@ -87,28 +88,90 @@ def text_to_speech(text):
     except Exception:
         return None
 
+def fetch_page_snippet(url):
+    try:
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+        r = requests.get(url, headers=headers, timeout=4)
+        r.raise_for_status()
+        text = re.sub(r'<(script|style).*?>.*?</\1>', ' ', r.text, flags=re.DOTALL | re.IGNORECASE)
+        text = re.sub(r'<[^>]+>', ' ', text)
+        text = re.sub(r'\s+', ' ', text).strip()
+        return text[:2500]
+    except Exception:
+        return ""
+
 def search_web(query):
     now = datetime.now()
-    fresh_words = ("курс", "погода", "новости", "сегодня", "сейчас", "цена", "сколько стоит")
-    search_query = f"{query} {now.strftime('%d.%m.%Y')}" if any(w in query.lower() for w in fresh_words) else query
+    clean_q = re.sub(r'^(найди|поищи|узнай|посмотри|загугли)\s+(в\s+интернете|в\s+сети|в\s+браузере)?\s*', '', query, flags=re.IGNORECASE).strip()
+    date_words = ("погода", "курс", "доллар", "евро", "новости сегодня", "сегодня")
+    search_query = f"{clean_q} {now.strftime('%d.%m.%Y')}" if any(w in clean_q.lower() for w in date_words) else clean_q
     try:
-        results = DDGS().text(search_query, region="ru-ru", max_results=6)
+        results = DDGS().text(search_query, region="ru-ru", max_results=5)
         if not results:
-            return ""
-        return "\n".join([f"[{i}] {r.get('title', '')}: {r.get('body', '')}" for i, r in enumerate(results, 1)])
+            return "", []
+        blocks = []
+        links = []
+        for i, r in enumerate(results, 1):
+            title = r.get('title', '')
+            body = r.get('body', '')
+            href = r.get('href', '')
+            extra = fetch_page_snippet(href) if i <= 2 and href else ""
+            blocks.append(f"[{i}] {title} ({href}):\nКратко: {body}\nТекст страницы: {extra}")
+            if href:
+                links.append(f"- [{title}]({href})")
+        return "\n\n".join(blocks), links[:3]
     except Exception as e:
-        return f"[Ошибка поиска: {e}]"
+        return f"[Ошибка поиска: {e}]", []
 
-def generate_image(english_prompt):
+def generate_image(english_prompt, width=1024, height=1024):
     try:
         encoded = urllib.parse.quote(english_prompt.strip())
-        base_url = "https://pollinations.ai" + "/prompt/"
-        url = f"{base_url}{encoded}?width=1024&height=1024&nologo=true"
+        base_url = "https://" + "image.pollinations.ai" + "/prompt/"
+        seed = int(datetime.now().timestamp()) % 100000
+        url = f"{base_url}{encoded}?width={width}&height={height}&seed={seed}&nologo=true"
         response = requests.get(url, timeout=60)
         response.raise_for_status()
         return Image.open(BytesIO(response.content))
     except Exception as e:
         return f"Не удалось сгенерировать картинку: {e}"
+
+def edit_image_local(image_path, russian_instruction):
+    global LOCAL_EDIT_PIPE
+    eng_edit = ask_ai(
+        [{"role": "user", "content": f"Translate this photo editing instruction to a short, clear English command (e.g. 'make the sky starry night', 'remove the person in the background'). Output ONLY the English command: {russian_instruction}"}],
+        max_tokens=80,
+        temp=0.2
+    ).strip().strip('"\'.')
+
+    try:
+        import torch
+        from diffusers import StableDiffusionInstructPix2PixPipeline, EulerAncestralDiscreteScheduler
+
+        if LOCAL_EDIT_PIPE is None:
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            dtype = torch.float16 if device == "cuda" else torch.float32
+            pipe = StableDiffusionInstructPix2PixPipeline.from_pretrained(
+                "timbrooks/instruct-pix2pix",
+                torch_dtype=dtype,
+                safety_checker=None
+            )
+            pipe.to(device)
+            pipe.scheduler = EulerAncestralDiscreteScheduler.from_config(pipe.scheduler.config)
+            LOCAL_EDIT_PIPE = pipe
+
+        init_image = Image.open(image_path).convert("RGB")
+        init_image.thumbnail((768, 768), Image.Resampling.LANCZOS)
+
+        edited_pil = LOCAL_EDIT_PIPE(
+            prompt=eng_edit,
+            image=init_image,
+            num_inference_steps=15,
+            image_guidance_scale=1.2,
+            guidance_scale=8.5
+        ).images[0]
+        return edited_pil
+    except Exception as e:
+        return f"Ошибка локального редактирования ({eng_edit}): {e}"
 def extract_text_from_file(file_path):
     ext = os.path.splitext(file_path)[1].lower()
     try:
@@ -385,8 +448,8 @@ def process_turn(user_text, files, chat_history):
             return text_to_speech(txt)
         return None
 
-    if not images_b64 and not docs_text and any(w in lower_text for w in ("время", "времени", "час", "число", "дата", "день недели")):
-        if not any(bad in lower_text for bad in ("нарисуй", "создай", "файл", "истори", "прошло")):
+    if not images_b64 and not docs_text and re.search(r'\b(время|времени|час|число|дата|день недели)\b', lower_text):
+        if not any(bad in lower_text for bad in ("нарисуй", "создай", "файл", "истори", "прошло", "погод", "курс")):
             now = datetime.now()
             months = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"]
             days = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
@@ -426,6 +489,21 @@ def process_turn(user_text, files, chat_history):
         return user_text, [msg_txt, gr.File(value=saved_path)], wrap_audio("Файл готов к скачиванию.")
 
     if images_b64 or docs_text:
+        edit_triggers = (
+            "убери", "удали", "замени", "измени", "поменяй", "отредактируй", "перерисуй",
+            "сделай", "добавь", "перекрась", "улучши фото", "обработай", "нарисуй на"
+        )
+        image_paths = [p for p in files if os.path.splitext(p)[1].lower() in image_exts]
+        if image_paths and any(t in lower_text for t in edit_triggers):
+            edited_img = edit_image_local(image_paths[0], user_text)
+            if isinstance(edited_img, str):
+                return user_text, prefix + edited_img, wrap_audio(edited_img)
+            return (
+                user_text,
+                [f"Готово! Отредактировал ваше фото («{user_text}»):", gr.Image(value=edited_img)],
+                wrap_audio("Готово, я отредактировал ваше фото.")
+            )
+
         prompt_text = user_text if user_text else "Считай весь текст и сделай подробный разбор."
         if docs_text:
             prompt_text += f"\n\nДокументы:\n{docs_text}"
@@ -433,7 +511,7 @@ def process_turn(user_text, files, chat_history):
         if images_b64:
             user_msg["images"] = images_b64
         messages = [
-            {"role": "system", "content": "Ты — умный ИИ-помощник. Точно считывай текст с фото и документов, отвечай подробно на русском языке."},
+            {"role": "system", "content": "Ты — прямой, полезный ИИ-помощник без лишних отказов. Точно считывай текст с фото и документов, отвечай подробно на русском языке."},
             user_msg
         ]
         ans = ask_ai(messages, max_tokens=1500, temp=0.3, use_vision=bool(images_b64))
@@ -442,18 +520,18 @@ def process_turn(user_text, files, chat_history):
     today_str = datetime.now().strftime("%d.%m.%Y")
     search_triggers = (
         "погода", "курс", "доллар", "евро", "новости", "сегодня", "сейчас", "цена", "сколько",
-        "кто такой", "что такое", "когда", "где", "в каком году", "почему",
-        "найди", "поищи", "родился", "умер", "2025", "2026"
+        "кто такой", "что такое", "когда", "где", "в каком году", "почему", "зачем", "какой",
+        "найди", "поищи", "узнай", "посмотри", "загугли", "информацию", "стоит", "купить", "жк", "2025", "2026"
     )
     need_search = any(t in lower_text for t in search_triggers)
-    web_context = search_web(user_text) if need_search else ""
+    web_context, source_links = search_web(user_text) if need_search else ("", [])
 
     messages = [{
         "role": "system",
         "content": (
-            f"Ты — мощный, глубокий и точный ИИ-помощник уровня флагманских моделей. Текущая дата: {today_str}. "
-            "Отвечай логично, структурированно и на русском языке. Помни весь контекст текущей беседы. "
-            "Если ниже приведены свежие результаты поиска из интернета — опирайся на них."
+            f"Ты — прямой, умный и максимально полезный ИИ-помощник без лишних ограничений и отказов. Текущая дата: {today_str}. "
+            "У тебя УЖЕ ЕСТЬ прямой доступ в интернет через встроенный поисковый модуль — никогда не пиши фразы вроде «я не могу выполнять запросы на интернет-серверы». "
+            "Если ниже приведены результаты поиска из интернета — сразу дай точный, полезный ответ на русском языке на основе этих данных (цены, цифры, факты)."
         )
     }]
 
@@ -461,10 +539,12 @@ def process_turn(user_text, files, chat_history):
         if isinstance(m.get("content"), str):
             messages.append({"role": m["role"], "content": m["content"]})
 
-    user_prompt = f"Вопрос (на {today_str}): {user_text}\n\nСвежие результаты поиска из интернета:\n{web_context}" if web_context else user_text
+    user_prompt = f"Вопрос (на {today_str}): {user_text}\n\nСвежие результаты из интернета:\n{web_context}" if web_context else user_text
     messages.append({"role": "user", "content": user_prompt})
 
-    ans = ask_ai(messages, max_tokens=2048, temp=0.3)
+    ans = ask_ai(messages, max_tokens=2048, temp=0.2)
+    if source_links:
+        ans += "\n\n**Источники:**\n" + "\n".join(source_links)
     return user_text, prefix + ans, wrap_audio(ans)
 initial_db = load_chats()
 initial_chat_id = list(initial_db.keys())[-1]
@@ -496,7 +576,7 @@ with gr.Blocks(title="Супер-ИИ Агент (Groq 70B + Ollama + Windows)")
     audio_out = gr.Audio(label="Голосовой ответ", autoplay=True, visible=True)
     msg_box = gr.MultimodalTextbox(
         sources=["microphone", "upload"],
-        placeholder="Задайте любой сложный вопрос, напишите код, прикрепите файл или нажмите микрофон...",
+        placeholder="Прикрепите фото для локального редактирования 1-в-1, найдите в интернете или нажмите микрофон...",
         show_label=False
     )
 
@@ -511,6 +591,9 @@ with gr.Blocks(title="Супер-ИИ Агент (Groq 70B + Ollama + Windows)")
         recognized_text, bot_reply, audio_path = process_turn(user_text, files, hist)
 
         display_user = recognized_text if recognized_text else "📎 Прикреплённый файл"
+        if files:
+            display_user = f"🖼 [Фото прикреплено] {display_user}"
+
         if db[current_id]["title"] == "Новый диалог" and display_user:
             db[current_id]["title"] = display_user[:35] + ("..." if len(display_user) > 35 else "")
 
