@@ -1,76 +1,107 @@
 import os
 import re
+import json
+import uuid
+import ctypes
+import asyncio
+import base64
 import tempfile
+import subprocess
+import webbrowser
 import urllib.parse
+from datetime import datetime
 import requests
-import torch
 import gradio as gr
-from PIL import Image
+import speech_recognition as sr
+import edge_tts
+from PIL import Image, ImageGrab
 from io import BytesIO
 from pypdf import PdfReader
 from docx import Document
-from transformers import Qwen2_5_VLForConditionalGeneration, AutoProcessor, BitsAndBytesConfig
-from qwen_vl_utils import process_vision_info
 from ddgs import DDGS
 
-# 1. Загружаем быструю мультимодальную модель Qwen2.5-VL-3B-Instruct
-model_id = "Qwen/Qwen2.5-VL-3B-Instruct"
-has_cuda = torch.cuda.is_available()
+OLLAMA_URL = "http://localhost:11434/api/chat"
+MODEL_NAME = "qwen2.5vl:3b"
+DOWNLOADS_DIR = os.path.join(os.path.expanduser("~"), "Downloads")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CHATS_FILE = os.path.join(BASE_DIR, "chats_db.json")
+VOICE_NAME = "ru-RU-DmitryNeural"
 
-print(f"Загружаю быструю модель {model_id} ({'GPU' if has_cuda else 'CPU'})...")
-processor = AutoProcessor.from_pretrained(model_id, min_pixels=256*28*28, max_pixels=512*28*28)
+def load_chats():
+    if os.path.exists(CHATS_FILE):
+        try:
+            with open(CHATS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict) and data:
+                    return data
+        except Exception:
+            pass
+    first_id = str(uuid.uuid4())[:8]
+    return {first_id: {"title": "Новый диалог", "messages": []}}
 
-if has_cuda:
-    bnb_config = BitsAndBytesConfig(
-        load_in_4bit=True,
-        bnb_4bit_compute_dtype=torch.float16,
-        bnb_4bit_quant_type="nf4"
-    )
-    model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-        model_id,
-        quantization_config=bnb_config,
-        torch_dtype=torch.float16,
-        device_map="auto"
-    )
-else:
-    # На процессоре работаем в float32 без тормозящего bitsandbytes
-    model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-        model_id,
-        torch_dtype=torch.float32,
-        device_map="cpu"
-    )
-
-# 2. Поиск в интернете
-def search_web(query):
+def save_chats(chats_db):
     try:
-        results = DDGS().text(query, region="ru-ru", max_results=4)
+        with open(CHATS_FILE, "w", encoding="utf-8") as f:
+            json.dump(chats_db, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+def speech_to_text(audio_path):
+    recognizer = sr.Recognizer()
+    try:
+        with sr.AudioFile(audio_path) as source:
+            audio_data = recognizer.record(source)
+        return recognizer.recognize_google(audio_data, language="ru-RU")
+    except sr.UnknownValueError:
+        return ""
+    except Exception as e:
+        return f"[Ошибка распознавания речи: {e}]"
+
+def text_to_speech(text):
+    clean_text = re.sub(r'[*#`_\[\]]', '', text)
+    clean_text = re.sub(r'https?://\S+', 'ссылка на экране', clean_text).strip()
+    if not clean_text:
+        return None
+    temp_audio = os.path.join(tempfile.gettempdir(), f"tts_{os.urandom(4).hex()}.mp3")
+
+    async def _save_tts():
+        communicate = edge_tts.Communicate(clean_text[:1500], VOICE_NAME)
+        await communicate.save(temp_audio)
+
+    try:
+        asyncio.run(_save_tts())
+        return temp_audio
+    except Exception:
+        return None
+
+def search_web(query):
+    now = datetime.now()
+    fresh_words = ("курс", "погода", "новости", "сегодня", "сейчас", "цена", "сколько стоит")
+    search_query = f"{query} {now.strftime('%d.%m.%Y')}" if any(w in query.lower() for w in fresh_words) else query
+    try:
+        results = DDGS().text(search_query, region="ru-ru", max_results=6)
         if not results:
             return ""
-        context = ""
-        for i, res in enumerate(results, 1):
-            context += f"[{i}] {res.get('title', '')}: {res.get('body', '')}\n"
-        return context
-    except Exception:
-        return ""
+        return "\n".join([f"[{i}] {r.get('title', '')}: {r.get('body', '')}" for i, r in enumerate(results, 1)])
+    except Exception as e:
+        return f"[Ошибка поиска: {e}]"
 
-# 3. Генерация картинок через Pollinations
 def generate_image(english_prompt):
     try:
         encoded = urllib.parse.quote(english_prompt.strip())
-        url = f"https://pollinations.ai{encoded}?width=1024&height=1024&nologo=true"
-        response = requests.get(url, timeout=45)
+        base_url = "https://pollinations.ai" + "/prompt/"
+        url = f"{base_url}{encoded}?width=1024&height=1024&nologo=true"
+        response = requests.get(url, timeout=60)
         response.raise_for_status()
         return Image.open(BytesIO(response.content))
     except Exception as e:
         return f"Не удалось сгенерировать картинку: {e}"
-
-# 4. Чтение текста из документов
 def extract_text_from_file(file_path):
     ext = os.path.splitext(file_path)[1].lower()
     try:
         if ext == ".pdf":
             reader = PdfReader(file_path)
-            return "\n".join([page.extract_text() or "" for page in reader.pages])[:12000]
+            return "\n".join([p.extract_text() or "" for p in reader.pages])[:12000]
         elif ext == ".docx":
             doc = Document(file_path)
             return "\n".join([p.text for p in doc.paragraphs])[:12000]
@@ -80,7 +111,6 @@ def extract_text_from_file(file_path):
     except Exception as e:
         return f"[Ошибка чтения файла: {e}]"
 
-# 5. Создание файла для скачивания на ПК
 def create_downloadable_file(filename, content):
     temp_dir = tempfile.gettempdir()
     safe_name = os.path.basename(filename.strip()) or "result.txt"
@@ -96,119 +126,422 @@ def create_downloadable_file(filename, content):
             f.write(content)
     return file_path
 
-# 6. Вызов модели (один проход)
-def ask_vlm(messages, max_tokens=700, temp=0.5):
-    text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-    image_inputs, video_inputs = process_vision_info(messages)
-    inputs = processor(
-        text=[text],
-        images=image_inputs,
-        videos=video_inputs,
-        padding=True,
-        return_tensors="pt"
-    ).to("cuda" if has_cuda else "cpu")
+def open_site_in_browser(site_query):
+    try:
+        results = DDGS().text(f"{site_query} официальный сайт", region="ru-ru", max_results=3)
+        for r in results:
+            href = r.get("href", "")
+            if href and "wikipedia.org" not in href:
+                webbrowser.open(href)
+                return f"Открываю в браузере: {href}"
+        if results and results[0].get("href"):
+            webbrowser.open(results[0]["href"])
+            return f"Открываю в браузере: {results[0]['href']}"
+    except Exception:
+        pass
+    search_url = f"https://ya.ru{urllib.parse.quote(site_query)}"
+    webbrowser.open(search_url)
+    return f"Открываю поиск в браузере: {site_query}"
 
-    with torch.no_grad():
-        generated_ids = model.generate(
-            **inputs,
-            max_new_tokens=max_tokens,
-            temperature=temp,
-            top_p=0.9,
-            do_sample=True
-        )
-    response_ids = generated_ids[0][len(inputs.input_ids[0]):]
-    return processor.decode(response_ids, skip_special_tokens=True)
+def control_pc(user_text):
+    lower = user_text.lower()
 
-# 7. Быстрая логика агента без лишних прогонов
-def chat_agent(message, history):
-    user_text = message.get("text", "").strip() if isinstance(message, dict) else str(message)
-    files = message.get("files", []) if isinstance(message, dict) else []
-    lower_text = user_text.lower()
+    if any(w in lower for w in ("скриншот", "снимок экрана", "сфоткай экран", "заскринь")):
+        try:
+            shot = ImageGrab.grab()
+            filename = f"screenshot_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+            save_path = os.path.join(DOWNLOADS_DIR, filename)
+            shot.save(save_path)
+            return [f"Скриншот сделан и сохранён в Загрузки (`{filename}`):", gr.Image(value=shot, label="Скриншот экрана")]
+        except Exception as e:
+            return f"Не удалось сделать скриншот: {e}"
 
+    if "громкость" in lower or "звук" in lower:
+        VK_VOLUME_MUTE = 0xAD
+        VK_VOLUME_DOWN = 0xAE
+        VK_VOLUME_UP = 0xAF
+        if any(w in lower for w in ("выключи", "отключи", "убери", "мут", "mute", "включи")):
+            ctypes.windll.user32.keybd_event(VK_VOLUME_MUTE, 0, 0, 0)
+            return "Переключил беззвучный режим."
+        elif any(w in lower for w in ("прибавь", "увеличь", "громче", "повысь")):
+            for _ in range(5):
+                ctypes.windll.user32.keybd_event(VK_VOLUME_UP, 0, 0, 0)
+            return "Прибавил громкость на 10%."
+        elif any(w in lower for w in ("убавь", "уменьши", "тише", "понизь")):
+            for _ in range(5):
+                ctypes.windll.user32.keybd_event(VK_VOLUME_DOWN, 0, 0, 0)
+            return "Убавил громкость на 10%."
+
+    if "сверни все" in lower or "рабочий стол" in lower:
+        ctypes.windll.user32.keybd_event(0x5B, 0, 0, 0)
+        ctypes.windll.user32.keybd_event(0x44, 0, 0, 0)
+        ctypes.windll.user32.keybd_event(0x44, 0, 2, 0)
+        ctypes.windll.user32.keybd_event(0x5B, 0, 2, 0)
+        return "Свернул все окна."
+
+    if lower.startswith(("закрой ", "выключи программу ", "убей процесс ")):
+        target = user_text.split(" ", 1)[1].strip()
+        target_lower = target.lower()
+        proc_map = {
+            "блокнот": "notepad.exe",
+            "калькулятор": "CalculatorApp.exe",
+            "проводник": "explorer.exe",
+            "диспетчер задач": "Taskmgr.exe",
+            "хром": "chrome.exe",
+            "яндекс": "browser.exe",
+            "браузер": "browser.exe",
+            "телеграм": "Telegram.exe",
+            "дискорд": "Discord.exe",
+            "стим": "steam.exe",
+            "ворд": "WINWORD.EXE",
+            "эксель": "EXCEL.EXE"
+        }
+        exe_name = None
+        for key, proc in proc_map.items():
+            if key in target_lower:
+                exe_name = proc
+                break
+        if not exe_name:
+            exe_name = ask_ollama(
+                [{"role": "user", "content": f"Напиши ТОЛЬКО имя процесса Windows (.exe) для закрытия программы '{target}'. Например: notepad.exe. Без лишних слов."}],
+                max_tokens=20,
+                temp=0.1
+            ).strip().strip('`"\'')
+        try:
+            subprocess.run(["taskkill", "/f", "/im", exe_name], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return f"Закрыл программу **{target}** (`{exe_name}`)."
+        except Exception:
+            return f"Не удалось закрыть `{exe_name}` (возможно, программа не запущена)."
+
+    url_match = re.search(r'(https?://[^\s]+)', user_text)
+    if url_match and any(w in lower for w in ("скачай", "загрузи", "download")):
+        url = url_match.group(1)
+        filename = os.path.basename(urllib.parse.urlparse(url).path) or "downloaded_file"
+        save_path = os.path.join(DOWNLOADS_DIR, filename)
+        try:
+            r = requests.get(url, stream=True, timeout=60)
+            r.raise_for_status()
+            with open(save_path, "wb") as f:
+                for chunk in r.iter_content(chunk_size=8192):
+                    f.write(chunk)
+            return f"Файл скачан в папку Загрузки: {save_path}"
+        except Exception as e:
+            return f"Не удалось скачать файл по ссылке: {e}"
+
+    if any(w in lower for w in ("установи ", "скачай программу ", "скачай приложение ", "установить ")):
+        app_query = ask_ollama(
+            [{"role": "user", "content": f"Выдели из запроса только точное английское название программы для поиска в winget (одним-двумя словами, без лишнего текста): {user_text}"}],
+            max_tokens=30,
+            temp=0.1
+        ).strip().strip('"\'.')
+        try:
+            subprocess.Popen(
+                f'start cmd /k "winget install --name "{app_query}" --accept-package-agreements --accept-source-agreements"',
+                shell=True
+            )
+            return f"Запустил поиск и установку {app_query} через Windows Package Manager."
+        except Exception as e:
+            return f"Ошибка запуска winget: {e}"
+
+    if "в браузере" in lower and any(w in lower for w in ("найди", "поищи", "открой")):
+        cleaned = re.sub(r'\b(найди|поищи|открой|в браузере|и)\b', ' ', lower)
+        cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+        if cleaned:
+            return open_site_in_browser(cleaned)
+
+    if lower.startswith(("открой ", "запусти ", "включи ")):
+        target = user_text.split(" ", 1)[1].strip()
+        target_lower = target.lower()
+
+        if "в браузере" in target_lower or target_lower.startswith("сайт "):
+            site_name = target_lower.replace("в браузере", "").replace("сайт", "").strip()
+            return open_site_in_browser(site_name)
+
+        shortcuts = {
+            "ютуб": "https://youtube.com",
+            "youtube": "https://youtube.com",
+            "вк": "https://vk.com",
+            "яндекс": "https://ya.ru",
+            "гугл": "https://google.com",
+            "циан": "https://cian.ru",
+            "авито": "https://avito.ru",
+            "озон": "https://ozon.ru",
+            "вб": "https://wildberries.ru",
+            "вайлдберриз": "https://wildberries.ru",
+            "загрузки": DOWNLOADS_DIR,
+            "блокнот": "notepad.exe",
+            "калькулятор": "calc.exe",
+            "проводник": "explorer.exe",
+            "диспетчер задач": "taskmgr.exe",
+            "настройки": "ms-settings:"
+        }
+        for key, action in shortcuts.items():
+            if key in target_lower:
+                if action.startswith("http"):
+                    webbrowser.open(action)
+                else:
+                    os.startfile(action)
+                return f"Открываю {target}"
+
+        if target_lower.startswith(("http://", "https://", "www.")) or ("." in target_lower and " " not in target_lower):
+            url = target if target_lower.startswith("http") else f"https://{target}"
+            webbrowser.open(url)
+            return f"Открываю сайт {url}"
+
+        cmd = ask_ollama(
+            [{"role": "user", "content": f"Если '{target}' — это стандартная программа Windows (например, notepad.exe, calc.exe, mspaint.exe), напиши ТОЛЬКО её exe-файл. Если это название сайта, сервиса или компании (например, циан, кинопоиск, дзен), ответь строго словом: WEB"}],
+            max_tokens=30,
+            temp=0.1
+        ).strip().strip('`"\'.')
+
+        if cmd.upper() == "WEB":
+            return open_site_in_browser(target)
+
+        try:
+            subprocess.Popen(f'start "" "{cmd}"', shell=True)
+            return f"Запускаю {cmd}"
+        except Exception:
+            return open_site_in_browser(target)
+
+    return None
+def ask_ollama(messages, max_tokens=600, temp=0.3):
+    payload = {
+        "model": MODEL_NAME,
+        "messages": messages,
+        "stream": False,
+        "options": {"num_predict": max_tokens, "temperature": temp}
+    }
+    try:
+        res = requests.post(OLLAMA_URL, json=payload, timeout=120)
+        res.raise_for_status()
+        return res.json()["message"]["content"]
+    except Exception as e:
+        return f"Ошибка связи с Ollama (убедитесь, что Ollama запущена): {e}"
+
+def process_turn(user_text, files, chat_history):
     image_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
-    images = []
+    audio_exts = {".wav", ".mp3", ".ogg", ".webm", ".m4a", ".flac"}
+    images_b64 = []
     docs_text = ""
+    voice_used = False
 
     for f_path in files:
         ext = os.path.splitext(f_path)[1].lower()
-        if ext in image_exts:
-            images.append(f_path)
+        if ext in audio_exts:
+            recognized = speech_to_text(f_path)
+            if recognized and not recognized.startswith("[Ошибка"):
+                user_text = f"{user_text} {recognized}".strip()
+                voice_used = True
+            elif recognized:
+                return user_text, recognized, None
+        elif ext in image_exts:
+            with open(f_path, "rb") as img_f:
+                images_b64.append(base64.b64encode(img_f.read()).decode("utf-8"))
         else:
-            extracted = extract_text_from_file(f_path)
-            docs_text += f"\n--- Файл {os.path.basename(f_path)} ---\n{extracted}\n"
+            docs_text += f"\n--- Файл {os.path.basename(f_path)} ---\n{extract_text_from_file(f_path)}\n"
 
-    # Сценарий 1: Генерация картинки (по ключевым словам)
+    if not user_text and not images_b64 and not docs_text:
+        return "", "Не удалось расслышать голос. Попробуйте сказать громче или написать текстом.", None
+
+    lower_text = user_text.lower()
+    speak_reply = voice_used or any(w in lower_text for w in ("скажи голосом", "озвучь", "ответь голосом"))
+    prefix = f"🎙 *Вы сказали: «{user_text}»*\n\n" if voice_used else ""
+
+    def wrap_audio(txt):
+        if speak_reply:
+            return text_to_speech(txt)
+        return None
+
+    if not images_b64 and not docs_text and any(w in lower_text for w in ("время", "времени", "час", "число", "дата", "день недели")):
+        if not any(bad in lower_text for bad in ("нарисуй", "создай", "файл", "истори", "прошло")):
+            now = datetime.now()
+            months = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"]
+            days = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
+            dt_reply = f"Сегодня {now.day} {months[now.month - 1]} {now.year} года ({days[now.weekday()]}), текущее время — {now.strftime('%H:%M')}."
+            return user_text, prefix + dt_reply, wrap_audio(dt_reply)
+
+    if not images_b64 and not docs_text:
+        pc_result = control_pc(user_text)
+        if pc_result:
+            if isinstance(pc_result, list):
+                return user_text, [prefix + pc_result[0], pc_result[1]], wrap_audio(pc_result[0])
+            return user_text, prefix + pc_result, wrap_audio(pc_result)
+
     draw_triggers = ("нарисуй", "сгенерируй картинку", "сгенерируй фото", "создай картинку", "создай изображение")
-    if not images and not docs_text and any(lower_text.startswith(t) for t in draw_triggers):
-        # Переводим запрос на английский одним коротким вызовом
-        eng_prompt = ask_vlm(
+    if not images_b64 and not docs_text and any(lower_text.startswith(t) for t in draw_triggers):
+        eng_prompt = ask_ollama(
             [{"role": "user", "content": f"Translate this image prompt to English, output ONLY the English prompt: {user_text}"}],
             max_tokens=80,
             temp=0.2
         )
         img = generate_image(eng_prompt)
         if isinstance(img, str):
-            return img
-        return gr.Image(value=img, label=f"Промпт: {eng_prompt}")
+            return user_text, prefix + img, wrap_audio(img)
+        return user_text, [f"Картинка по запросу: *{eng_prompt}*", gr.Image(value=img)], wrap_audio("Готово, я нарисовал картинку.")
 
-    # Сценарий 2: Создание файла для скачивания (по ключевым словам)
     file_triggers = ("сохрани в файл", "создай файл", "сгенерируй файл", "дай скачать", "в формате ")
     if any(t in lower_text for t in file_triggers):
         match = re.search(r'[\w\-.]+\.(txt|py|html|css|js|md|docx|csv|json)', lower_text)
         filename = match.group(0) if match else ("result.docx" if "docx" in lower_text or "ворд" in lower_text else "result.txt")
-        file_gen_messages = [
-            {
-                "role": "system",
-                "content": f"Выдай исключительно готовое содержимое для файла '{filename}' без комментариев и обёрток ```."
-            },
+        file_messages = [
+            {"role": "system", "content": f"Выдай исключительно готовое содержимое для файла '{filename}' без комментариев и обёрток ```."},
             {"role": "user", "content": f"{user_text}\n{docs_text}"}
         ]
-        file_content = ask_vlm(file_gen_messages, max_tokens=1500, temp=0.4)
+        file_content = ask_ollama(file_messages, max_tokens=1500, temp=0.4)
         saved_path = create_downloadable_file(filename, file_content)
-        return [
-            f"Готово! Файл **{os.path.basename(saved_path)}** создан — нажмите ниже, чтобы скачать:",
-            gr.File(value=saved_path)
-        ]
+        msg_txt = f"Готово! Файл **{os.path.basename(saved_path)}** создан:"
+        return user_text, [msg_txt, gr.File(value=saved_path)], wrap_audio("Файл готов к скачиванию.")
 
-    # Сценарий 3: Анализ картинок или документов
-    if images or docs_text:
-        content = []
-        for img_path in images:
-            content.append({"type": "image", "image": img_path})
-        prompt_text = user_text if user_text else "Считай весь текст с изображения и сделай подробный разбор."
+    if images_b64 or docs_text:
+        prompt_text = user_text if user_text else "Считай весь текст и сделай подробный разбор."
         if docs_text:
             prompt_text += f"\n\nДокументы:\n{docs_text}"
-        content.append({"type": "text", "text": prompt_text})
-
+        user_msg = {"role": "user", "content": prompt_text}
+        if images_b64:
+            user_msg["images"] = images_b64
         messages = [
-            {"role": "system", "content": "Ты — умный ИИ-помощник. Точно считывай текст с фото и документов, отвечай по-русски."},
-            {"role": "user", "content": content}
+            {"role": "system", "content": "Ты — быстрый ИИ-помощник. Точно считывай текст с фото и документов, отвечай по-русски."},
+            user_msg
         ]
-        return ask_vlm(messages, max_tokens=1000, temp=0.3)
+        ans = ask_ollama(messages, max_tokens=900, temp=0.3)
+        return user_text or "Анализ файла", prefix + ans, wrap_audio(ans)
 
-    # Сценарий 4: Обычный чат (лезем в интернет только если вопрос про свежие данные/новости/погоду/курс)
-    search_triggers = ("погода", "курс", "новости", "сегодня", "сейчас", "цена", "сколько стоит", "кто такой", "что такое", "найди", "поищи", "2025", "2026")
-    web_context = search_web(user_text) if any(t in lower_text for t in search_triggers) else ""
+    today_str = datetime.now().strftime("%d.%m.%Y")
+    search_triggers = (
+        "погода", "курс", "доллар", "евро", "новости", "сегодня", "сейчас", "цена", "сколько",
+        "кто такой", "что такое", "когда", "где", "в каком году", "почему",
+        "найди", "поищи", "родился", "умер", "2025", "2026"
+    )
+    need_search = any(t in lower_text for t in search_triggers)
+    web_context = search_web(user_text) if need_search else ""
 
-    system_prompt = "Ты — умный, быстрый ИИ-помощник. Отвечай чётко, по делу и на русском языке."
-    messages = [{"role": "system", "content": system_prompt}]
-    for msg in history[-4:]:
-        content_val = msg.get("content")
-        if isinstance(content_val, str):
-            messages.append({"role": msg["role"], "content": content_val})
+    if need_search and (not web_context or web_context.startswith("[Ошибка")):
+        err_msg = f"Не удалось получить актуальные данные из интернета на {today_str} ({web_context or 'пустой ответ поиска'})."
+        return user_text, prefix + err_msg, wrap_audio(err_msg)
 
-    user_prompt = f"{user_text}\n\nСвежие данные из сети:\n{web_context}" if web_context else user_text
+    messages = [{
+        "role": "system",
+        "content": (
+            f"Ты — умный голосовой ИИ-помощник. Текущая дата: {today_str}. Отвечай чётко, кратко и на русском языке. "
+            "Помни весь контекст текущей беседы выше. Если приведены результаты поиска из интернета — бери актуальные цифры и факты строго из них."
+        )
+    }]
+
+    for m in chat_history[-16:]:
+        if isinstance(m.get("content"), str):
+            messages.append({"role": m["role"], "content": m["content"]})
+
+    user_prompt = f"Вопрос (на {today_str}): {user_text}\n\nСвежие результаты поиска из интернета:\n{web_context}" if web_context else user_text
     messages.append({"role": "user", "content": user_prompt})
 
-    return ask_vlm(messages, max_tokens=700, temp=0.5)
+    ans = ask_ollama(messages, max_tokens=600, temp=0.2)
+    return user_text, prefix + ans, wrap_audio(ans)
+initial_db = load_chats()
+initial_chat_id = list(initial_db.keys())[-1]
 
-# 8. Запуск интерфейса
-demo = gr.ChatInterface(
-    fn=chat_agent,
-    multimodal=True,
-    title="Быстрый ИИ-Агент (Qwen2.5-VL-3B)",
-    description="Отвечает на вопросы, ищет в интернете, читает текст с фото/документов, рисует картинки и сохраняет файлы."
-)
+def get_chat_choices(db):
+    return [(f"💬 {data['title']}", cid) for cid, data in reversed(list(db.items()))]
+
+with gr.Blocks(title="Голосовой ИИ-Агент с историей диалогов") as demo:
+    chats_state = gr.State(initial_db)
+    current_id_state = gr.State(initial_chat_id)
+
+    with gr.Sidebar(open=True, label="Последние диалоги"):
+        gr.Markdown("### 🗂 История диалогов")
+        new_chat_btn = gr.Button("➕ Новый чат", variant="primary")
+        chat_selector = gr.Radio(
+            choices=get_chat_choices(initial_db),
+            value=initial_chat_id,
+            label="Выберите диалог:",
+            interactive=True
+        )
+        del_chat_btn = gr.Button("🗑 Удалить текущий чат", variant="secondary", size="sm")
+
+    gr.Markdown("## 🤖 Голосовой ИИ-Агент с памятью и управлением ПК")
+    chatbot = gr.Chatbot(
+        value=initial_db[initial_chat_id]["messages"],
+        height=540,
+        label="Чат"
+    )
+    audio_out = gr.Audio(label="Голосовой ответ", autoplay=True, visible=True)
+    msg_box = gr.MultimodalTextbox(
+        sources=["microphone", "upload"],
+        placeholder="Напишите запрос, прикрепите файл или нажмите на микрофон...",
+        show_label=False
+    )
+
+    def on_submit(message, current_id, db):
+        user_text = message.get("text", "").strip() if isinstance(message, dict) else str(message)
+        files = message.get("files", []) if isinstance(message, dict) else []
+
+        if current_id not in db:
+            db[current_id] = {"title": "Новый диалог", "messages": []}
+
+        hist = db[current_id]["messages"]
+        recognized_text, bot_reply, audio_path = process_turn(user_text, files, hist)
+
+        display_user = recognized_text if recognized_text else "📎 Прикреплённый файл"
+        if db[current_id]["title"] == "Новый диалог" and display_user:
+            db[current_id]["title"] = display_user[:35] + ("..." if len(display_user) > 35 else "")
+
+        hist.append({"role": "user", "content": display_user})
+
+        if isinstance(bot_reply, list):
+            hist.append({"role": "assistant", "content": bot_reply[0]})
+            hist.append({"role": "assistant", "content": bot_reply[1]})
+        else:
+            hist.append({"role": "assistant", "content": bot_reply})
+
+        save_chats(db)
+        return (
+            {"text": "", "files": []},
+            hist,
+            db,
+            gr.update(choices=get_chat_choices(db), value=current_id),
+            audio_path
+        )
+
+    def on_select_chat(selected_id, db):
+        if selected_id and selected_id in db:
+            return selected_id, db[selected_id]["messages"]
+        return selected_id, []
+
+    def on_new_chat(db):
+        new_id = str(uuid.uuid4())[:8]
+        db[new_id] = {"title": "Новый диалог", "messages": []}
+        save_chats(db)
+        return new_id, [], db, gr.update(choices=get_chat_choices(db), value=new_id)
+
+    def on_delete_chat(current_id, db):
+        if current_id in db:
+            del db[current_id]
+        if not db:
+            new_id = str(uuid.uuid4())[:8]
+            db[new_id] = {"title": "Новый диалог", "messages": []}
+        next_id = list(db.keys())[-1]
+        save_chats(db)
+        return next_id, db[next_id]["messages"], db, gr.update(choices=get_chat_choices(db), value=next_id)
+
+    msg_box.submit(
+        on_submit,
+        inputs=[msg_box, current_id_state, chats_state],
+        outputs=[msg_box, chatbot, chats_state, chat_selector, audio_out]
+    )
+    chat_selector.change(
+        on_select_chat,
+        inputs=[chat_selector, chats_state],
+        outputs=[current_id_state, chatbot]
+    )
+    new_chat_btn.click(
+        on_new_chat,
+        inputs=[chats_state],
+        outputs=[current_id_state, chatbot, chats_state, chat_selector]
+    )
+    del_chat_btn.click(
+        on_delete_chat,
+        inputs=[current_id_state, chats_state],
+        outputs=[current_id_state, chatbot, chats_state, chat_selector]
+    )
 
 if __name__ == "__main__":
-    demo.launch(share=False, inline=True, height=700)
+    demo.launch(share=False, inline=True)

@@ -1,10 +1,9 @@
-transformers
-accelerate
-bitsandbytes
-ddgs
 gradio
-qwen-vl-utils
+ddgs
 pypdf
 python-docx
 requests
 pillow
+SpeechRecognition
+edge-tts
+pydub
