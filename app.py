@@ -20,12 +20,25 @@ from pypdf import PdfReader
 from docx import Document
 from ddgs import DDGS
 
-OLLAMA_URL = "http://localhost:11434/api/chat"
-MODEL_NAME = "qwen2.5vl:3b"
-DOWNLOADS_DIR = os.path.join(os.path.expanduser("~"), "Downloads")
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+KEY_FILE = os.path.join(BASE_DIR, "api_key.txt")
 CHATS_FILE = os.path.join(BASE_DIR, "chats_db.json")
+DOWNLOADS_DIR = os.path.join(os.path.expanduser("~"), "Downloads")
+
+GROQ_URL = "https://" + "api." + "groq.com" + "/openai/v1/chat/completions"
+GROQ_MODEL = "llama-3.3-70b-versatile"
+OLLAMA_URL = "http://localhost:11434/api/chat"
+OLLAMA_VISION_MODEL = "qwen2.5vl:3b"
 VOICE_NAME = "ru-RU-DmitryNeural"
+
+def get_groq_key():
+    if os.path.exists(KEY_FILE):
+        try:
+            with open(KEY_FILE, "r", encoding="utf-8") as f:
+                return f.read().strip()
+        except Exception:
+            pass
+    return os.environ.get("GROQ_API_KEY", "").strip()
 
 def load_chats():
     if os.path.exists(CHATS_FILE):
@@ -202,7 +215,7 @@ def control_pc(user_text):
                 exe_name = proc
                 break
         if not exe_name:
-            exe_name = ask_ollama(
+            exe_name = ask_ai(
                 [{"role": "user", "content": f"Напиши ТОЛЬКО имя процесса Windows (.exe) для закрытия программы '{target}'. Например: notepad.exe. Без лишних слов."}],
                 max_tokens=20,
                 temp=0.1
@@ -229,7 +242,7 @@ def control_pc(user_text):
             return f"Не удалось скачать файл по ссылке: {e}"
 
     if any(w in lower for w in ("установи ", "скачай программу ", "скачай приложение ", "установить ")):
-        app_query = ask_ollama(
+        app_query = ask_ai(
             [{"role": "user", "content": f"Выдели из запроса только точное английское название программы для поиска в winget (одним-двумя словами, без лишнего текста): {user_text}"}],
             max_tokens=30,
             temp=0.1
@@ -288,7 +301,7 @@ def control_pc(user_text):
             webbrowser.open(url)
             return f"Открываю сайт {url}"
 
-        cmd = ask_ollama(
+        cmd = ask_ai(
             [{"role": "user", "content": f"Если '{target}' — это стандартная программа Windows (например, notepad.exe, calc.exe, mspaint.exe), напиши ТОЛЬКО её exe-файл. Если это название сайта, сервиса или компании (например, циан, кинопоиск, дзен), ответь строго словом: WEB"}],
             max_tokens=30,
             temp=0.1
@@ -304,9 +317,29 @@ def control_pc(user_text):
             return open_site_in_browser(target)
 
     return None
-def ask_ollama(messages, max_tokens=600, temp=0.3):
+def ask_ai(messages, max_tokens=1500, temp=0.3, use_vision=False):
+    api_key = get_groq_key()
+
+    if not use_vision and api_key:
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json"
+        }
+        payload = {
+            "model": GROQ_MODEL,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temp
+        }
+        try:
+            res = requests.post(GROQ_URL, headers=headers, json=payload, timeout=30)
+            res.raise_for_status()
+            return res.json()["choices"][0]["message"]["content"]
+        except Exception:
+            pass
+
     payload = {
-        "model": MODEL_NAME,
+        "model": OLLAMA_VISION_MODEL,
         "messages": messages,
         "stream": False,
         "options": {"num_predict": max_tokens, "temperature": temp}
@@ -316,7 +349,7 @@ def ask_ollama(messages, max_tokens=600, temp=0.3):
         res.raise_for_status()
         return res.json()["message"]["content"]
     except Exception as e:
-        return f"Ошибка связи с Ollama (убедитесь, что Ollama запущена): {e}"
+        return f"Ошибка связи с ИИ (проверьте интернет/VPN для Groq или запустите Ollama): {e}"
 
 def process_turn(user_text, files, chat_history):
     image_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
@@ -369,7 +402,7 @@ def process_turn(user_text, files, chat_history):
 
     draw_triggers = ("нарисуй", "сгенерируй картинку", "сгенерируй фото", "создай картинку", "создай изображение")
     if not images_b64 and not docs_text and any(lower_text.startswith(t) for t in draw_triggers):
-        eng_prompt = ask_ollama(
+        eng_prompt = ask_ai(
             [{"role": "user", "content": f"Translate this image prompt to English, output ONLY the English prompt: {user_text}"}],
             max_tokens=80,
             temp=0.2
@@ -387,7 +420,7 @@ def process_turn(user_text, files, chat_history):
             {"role": "system", "content": f"Выдай исключительно готовое содержимое для файла '{filename}' без комментариев и обёрток ```."},
             {"role": "user", "content": f"{user_text}\n{docs_text}"}
         ]
-        file_content = ask_ollama(file_messages, max_tokens=1500, temp=0.4)
+        file_content = ask_ai(file_messages, max_tokens=3000, temp=0.3)
         saved_path = create_downloadable_file(filename, file_content)
         msg_txt = f"Готово! Файл **{os.path.basename(saved_path)}** создан:"
         return user_text, [msg_txt, gr.File(value=saved_path)], wrap_audio("Файл готов к скачиванию.")
@@ -400,10 +433,10 @@ def process_turn(user_text, files, chat_history):
         if images_b64:
             user_msg["images"] = images_b64
         messages = [
-            {"role": "system", "content": "Ты — быстрый ИИ-помощник. Точно считывай текст с фото и документов, отвечай по-русски."},
+            {"role": "system", "content": "Ты — умный ИИ-помощник. Точно считывай текст с фото и документов, отвечай подробно на русском языке."},
             user_msg
         ]
-        ans = ask_ollama(messages, max_tokens=900, temp=0.3)
+        ans = ask_ai(messages, max_tokens=1500, temp=0.3, use_vision=bool(images_b64))
         return user_text or "Анализ файла", prefix + ans, wrap_audio(ans)
 
     today_str = datetime.now().strftime("%d.%m.%Y")
@@ -415,15 +448,12 @@ def process_turn(user_text, files, chat_history):
     need_search = any(t in lower_text for t in search_triggers)
     web_context = search_web(user_text) if need_search else ""
 
-    if need_search and (not web_context or web_context.startswith("[Ошибка")):
-        err_msg = f"Не удалось получить актуальные данные из интернета на {today_str} ({web_context or 'пустой ответ поиска'})."
-        return user_text, prefix + err_msg, wrap_audio(err_msg)
-
     messages = [{
         "role": "system",
         "content": (
-            f"Ты — умный голосовой ИИ-помощник. Текущая дата: {today_str}. Отвечай чётко, кратко и на русском языке. "
-            "Помни весь контекст текущей беседы выше. Если приведены результаты поиска из интернета — бери актуальные цифры и факты строго из них."
+            f"Ты — мощный, глубокий и точный ИИ-помощник уровня флагманских моделей. Текущая дата: {today_str}. "
+            "Отвечай логично, структурированно и на русском языке. Помни весь контекст текущей беседы. "
+            "Если ниже приведены свежие результаты поиска из интернета — опирайся на них."
         )
     }]
 
@@ -434,7 +464,7 @@ def process_turn(user_text, files, chat_history):
     user_prompt = f"Вопрос (на {today_str}): {user_text}\n\nСвежие результаты поиска из интернета:\n{web_context}" if web_context else user_text
     messages.append({"role": "user", "content": user_prompt})
 
-    ans = ask_ollama(messages, max_tokens=600, temp=0.2)
+    ans = ask_ai(messages, max_tokens=2048, temp=0.3)
     return user_text, prefix + ans, wrap_audio(ans)
 initial_db = load_chats()
 initial_chat_id = list(initial_db.keys())[-1]
@@ -442,7 +472,7 @@ initial_chat_id = list(initial_db.keys())[-1]
 def get_chat_choices(db):
     return [(f"💬 {data['title']}", cid) for cid, data in reversed(list(db.items()))]
 
-with gr.Blocks(title="Голосовой ИИ-Агент с историей диалогов") as demo:
+with gr.Blocks(title="Супер-ИИ Агент (Groq 70B + Ollama + Windows)") as demo:
     chats_state = gr.State(initial_db)
     current_id_state = gr.State(initial_chat_id)
 
@@ -457,7 +487,7 @@ with gr.Blocks(title="Голосовой ИИ-Агент с историей д�
         )
         del_chat_btn = gr.Button("🗑 Удалить текущий чат", variant="secondary", size="sm")
 
-    gr.Markdown("## 🤖 Голосовой ИИ-Агент с памятью и управлением ПК")
+    gr.Markdown("## 🧠 Супер-ИИ Агент (Groq 70B + Голос + Управление ПК)")
     chatbot = gr.Chatbot(
         value=initial_db[initial_chat_id]["messages"],
         height=540,
@@ -466,7 +496,7 @@ with gr.Blocks(title="Голосовой ИИ-Агент с историей д�
     audio_out = gr.Audio(label="Голосовой ответ", autoplay=True, visible=True)
     msg_box = gr.MultimodalTextbox(
         sources=["microphone", "upload"],
-        placeholder="Напишите запрос, прикрепите файл или нажмите на микрофон...",
+        placeholder="Задайте любой сложный вопрос, напишите код, прикрепите файл или нажмите микрофон...",
         show_label=False
     )
 
