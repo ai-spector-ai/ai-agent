@@ -270,7 +270,7 @@ def text_to_speech(text):
         await communicate.save(temp_audio)
 
     try:
-        asyncio.run(_save_tts())
+        asyncio.run(asyncio.wait_for(_save_tts(), timeout=2.5))
         if os.path.exists(temp_audio) and os.path.getsize(temp_audio) > 500:
             return temp_audio
     except Exception:
@@ -488,7 +488,7 @@ def ask_council_ai(messages, max_tokens=2000, temp=0.25):
 
     with ThreadPoolExecutor(max_workers=4) as executor:
         futures = [executor.submit(_worker, item) for item in council_models]
-        for fut in as_completed(futures, timeout=12):
+        for fut in as_completed(futures, timeout=6):
             try:
                 name, ans = fut.result()
                 if ans and len(ans.strip()) > 10:
@@ -1013,7 +1013,9 @@ def process_turn(user_text, files, chat_history, selected_model=DEFAULT_MODEL_LA
     docs_text = ""
     voice_used = False
 
-    for f_path in files:
+    for raw_f in files:
+        f_path = raw_f.get("path", "") if isinstance(raw_f, dict) else str(raw_f)
+        if not f_path: continue
         ext = os.path.splitext(f_path)[1].lower()
         if ext in audio_exts:
             recognized = speech_to_text(f_path)
@@ -1023,8 +1025,11 @@ def process_turn(user_text, files, chat_history, selected_model=DEFAULT_MODEL_LA
             elif recognized:
                 return user_text, recognized, None
         elif ext in image_exts:
-            with open(f_path, "rb") as img_f:
-                images_b64.append(base64.b64encode(img_f.read()).decode("utf-8"))
+            im = Image.open(f_path).convert("RGB")
+            im.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
+            b = BytesIO()
+            im.save(b, format="JPEG", quality=82)
+            images_b64.append(base64.b64encode(b.getvalue()).decode("utf-8"))
         else:
             docs_text += f"\n--- Файл {os.path.basename(f_path)} ---\n{extract_text_from_file(f_path)}\n"
 
@@ -1106,7 +1111,7 @@ def process_turn(user_text, files, chat_history, selected_model=DEFAULT_MODEL_LA
                         GROQ_URL,
                         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
                         json=groq_vis_payload,
-                        timeout=12
+                        timeout=6
                     )
                     r.raise_for_status()
                     ans = r.json()["choices"][0]["message"]["content"]
@@ -1179,7 +1184,7 @@ def process_turn(user_text, files, chat_history, selected_model=DEFAULT_MODEL_LA
             "убери", "удали", "замени", "измени", "поменяй", "отредактируй", "перерисуй",
             "сделай", "добавь", "перекрась", "улучши фото", "обработай", "нарисуй на"
         )
-        image_paths = [p for p in files if os.path.splitext(p).lower() in image_exts]
+        image_paths = [p for p in files if os.path.splitext(p)[1].lower() in image_exts]
         if image_paths and any(t in lower_text for t in edit_triggers):
             edited_result = edit_image_local(image_paths, user_text)
             if edited_result.startswith("Ошибка"):
@@ -1200,7 +1205,15 @@ def process_turn(user_text, files, chat_history, selected_model=DEFAULT_MODEL_LA
             {"role": "system", "content": "Ты — умный, внимательный ИИ-помощник. Точно считывай текст с фото и документов, рассуждай логично и отвечай подробно на русском языке."},
             user_msg
         ]
-        ans = ask_ai(messages, max_tokens=1800, temp=0.25, use_vision=bool(images_b64), selected_model=selected_model)
+        ans = None
+        if images_b64 and get_groq_key():
+            try:
+                r = requests.post(GROQ_URL, headers={"Authorization": f"Bearer {get_groq_key()}", "Content-Type": "application/json"}, json={"model": "meta-llama/llama-4-scout-17b-16e-instruct", "messages": [{"role": "user", "content": [{"type": "text", "text": prompt_text}, {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{images_b64[0]}"}}]}], "max_tokens": 1500, "temperature": 0.2}, timeout=25)
+                r.raise_for_status()
+                ans = r.json()["choices"][0]["message"]["content"]
+            except Exception: ans = None
+        if not ans:
+            ans = ask_ai(messages, max_tokens=1800, temp=0.25, use_vision=bool(images_b64), selected_model=selected_model)
         return user_text or "Анализ файла", prefix + ans, wrap_audio(ans)
 
     auto_learn_from_message(user_text)
@@ -1306,47 +1319,74 @@ def speak_text_aloud(text):
         )
         p.communicate(input=clean)
 
-def ask_screen_command_popup():
-    ps_input = (
-        "Add-Type -AssemblyName Microsoft.VisualBasic; "
-        "[Microsoft.VisualBasic.Interaction]::InputBox('Введите команду или вопрос по текущему экрану:', 'Супер-ИИ Агент (Зрение экрана)', 'Что здесь происходит и куда нажать?')"
-    )
+LOG_F="screen_log.json"
+def save_screen_log(q_txt,ans_txt):
+    import json,datetime
+    logs=json.load(open(LOG_F,encoding="utf-8")) if os.path.exists(LOG_F) else []
+    ts=datetime.datetime.now().strftime(chr(37)+"H:"+chr(37)+"M:"+chr(37)+"S")
+    logs.insert(0,"### "+ts+" - "+q_txt+nl+str(ans_txt))
+    json.dump(logs[:20],open(LOG_F,"w",encoding="utf-8"),ensure_ascii=False,indent=2)
+def get_screen_log():
     try:
-        res = subprocess.check_output(
-            ["powershell", "-WindowStyle", "Hidden", "-Command", ps_input],
-            text=True,
-            encoding="cp866",
-            errors="ignore"
-        ).strip()
-        return res
-    except Exception:
-        return ""
+        import json
+        fp=os.path.join(BASE_DIR,"screen_log.json")
+        if not os.path.exists(fp): return "Журнал пуст (нажмите F8)"
+        logs=json.load(open(fp,encoding="utf-8"))
+        return (chr(10)+"---"+chr(10)).join(logs) if logs else "Журнал пуст"
+    except Exception as ex: return str(ex)
+
+F8_BUSY = False
+def on_f8_pressed():
+    global F8_BUSY
+    import io,base64,requests,winsound,json,time
+    if F8_BUSY:
+        try: winsound.Beep(350, 120)
+        except Exception: pass
+        return
+    F8_BUSY = True
+    try:
+        from PIL import ImageGrab
+        print(">>> F8 PRESSED! <<<", flush=True)
+        winsound.Beep(800, 120)
+        def wlog(txt):
+            json.dump([time.ctime()+chr(10)+str(txt)], open(os.path.join(BASE_DIR,"screen_log.json"),"w",encoding="utf-8"), ensure_ascii=False)
+        wlog("⏳ Делаю снимок и думаю...")
+        try:
+            img=ImageGrab.grab().convert("RGB")
+            img.thumbnail((1024,1024))
+            buf=io.BytesIO(); img.save(buf,format="JPEG",quality=75)
+            b64=base64.b64encode(buf.getvalue()).decode("utf-8")
+            pr="Отвечай строго на русском языке! Опиши, что изображено на этом скриншоте, и реши любую видимую на нём задачу или вопрос по шагам."
+            d=dict(model="meta-llama/llama-4-scout-17b-16e-instruct",messages=[dict(role="user",content=[dict(type="text",text=pr),dict(type="image_url",image_url=dict(url="data:image/jpeg;base64,"+b64))])],max_tokens=1200,temperature=0.2)
+            ans=None
+            try:
+                r=requests.post(GROQ_URL,headers=dict(Authorization="Bearer "+get_groq_key()),json=d,timeout=5)
+                if r.ok: ans=r.json()["choices"][0]["message"]["content"]
+            except Exception: pass
+            if not ans:
+                r2=requests.post(OLLAMA_URL,json=dict(model="llava",messages=[dict(role="user",content=pr,images=[b64])],stream=False),timeout=120)
+                ans=r2.json()["message"]["content"] if r2.ok else "Ошибка Ollama: "+str(r2.status_code)
+            wlog(ans)
+            winsound.Beep(1100, 150)
+            speak_text_aloud(ans)
+        except Exception as ex:
+            wlog("Сбой F8: "+str(ex))
+    finally:
+        F8_BUSY = False
+
 
 def global_hotkey_worker():
-    user32 = ctypes.windll.user32
-    MOD_NOREPEAT = 0x4000
-    VK_F9 = 0x78
-    VK_F8 = 0x77
-    user32.RegisterHotKey(None, 1, MOD_NOREPEAT, VK_F9)
-    user32.RegisterHotKey(None, 2, MOD_NOREPEAT, VK_F8)
+    import ctypes, ctypes.wintypes
+    u32 = ctypes.windll.user32
+    u32.RegisterHotKey(None, 1, 0x0000, 0x77)
+    u32.RegisterHotKey(None, 2, 0x0003, 0x53)
+    u32.RegisterHotKey(None, 3, 0x0000, 0x73)
+    u32.RegisterHotKey(None, 4, 0x0000, 0x78)
     msg = ctypes.wintypes.MSG()
-    while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
+    while u32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
         if msg.message == 0x0312:
-            if msg.wParam == 1:
-                webbrowser.open("http://127.0.0.1:7860")
-            elif msg.wParam == 2:
-                user_cmd = ask_screen_command_popup()
-                if user_cmd:
-                    _, reply_text, _ = process_turn(
-                        f"Посмотри на экран: {user_cmd}",
-                        list(),
-                        list()
-                    )
-                    if isinstance(reply_text, list):
-                        reply_text = reply_text
-                    speak_text_aloud(reply_text)
-        user32.TranslateMessage(ctypes.byref(msg))
-        user32.DispatchMessageW(ctypes.byref(msg))
+            if msg.wParam in (1, 2, 3): threading.Thread(target=on_f8_pressed, daemon=True).start()
+            elif msg.wParam == 4: webbrowser.open("http://127.0.0.1:7860")
 
 threading.Thread(target=global_hotkey_worker, daemon=True).start()
 
@@ -1385,9 +1425,6 @@ with gr.Blocks(title="Супер-ИИ Агент",theme=gr.themes.Base(primary_h
         with gr.Accordion("⚙️ Настройки",open=False):
             theme_dropdown=gr.Dropdown(choices=list(THEMES_CSS.keys()),value="8. Minimal Zen",label="🎨 Тема",interactive=True)
             font_slider=gr.Slider(minimum=13,maximum=20,value=17,step=1,label="🔠 Размер шрифта",interactive=True)
-            js_fn = "(th, fs) => { let z=(fs/16); let c=document.getElementById('resizable-chat'); if(c){c.style.zoom=z.toFixed(2);} let setFs=(root)=>{ root.querySelectorAll('span,label,button,p,textarea,input').forEach(el=>{ if(!c || !c.contains(el)){ el.style.setProperty('font-size', (fs-2)+'px', 'important'); el.style.setProperty('font-weight', '600', 'important'); } }); root.querySelectorAll('*').forEach(el=>{ if(el.shadowRoot){ setFs(el.shadowRoot); } }); }; setFs(document); return []; }"
-            font_slider.change(None, inputs=[theme_dropdown, font_slider], outputs=[], js=js_fn)
-            theme_dropdown.change(lambda th: chr(60)+"style"+chr(62)+THEMES_CSS.get(th,"")+chr(60)+"/style"+chr(62), inputs=[theme_dropdown], outputs=[theme_html])
             voice_radio=gr.Dropdown(choices=["👨 Мужской (Айдар)","👩 Женский (Ксения)"],value="👨 Мужской (Айдар)",label="🗣 Диктор",interactive=True)
             def on_change_voice(v):
                 global VOICE_NAME
@@ -1396,6 +1433,63 @@ with gr.Blocks(title="Супер-ИИ Агент",theme=gr.themes.Base(primary_h
             auto_tts_checkbox=gr.Checkbox(label="🔊 Озвучка ответов",value=True)
             height_slider=gr.Slider(minimum=250,maximum=850,value=440,step=20,label="📏 Высота чата",interactive=True)
             gr.Markdown("`F9` чат • `F8` экран")
+        with gr.Accordion("👁️ Журнал экрана (F8)",open=True):
+            with gr.Row():
+                snap_now_btn=gr.Button("📸 Экран (2с)",size="sm",elem_classes="steel-btn")
+                refresh_log_btn=gr.Button("🔄 Обновить",size="sm",elem_classes="steel-btn")
+                import time
+                time.sleep(2)
+            screen_log_md=gr.Markdown(get_screen_log())
+            refresh_log_btn.click(get_screen_log,outputs=[screen_log_md])
+    def solve_screen_btn():
+        try:
+            import time,io,base64,requests
+            from PIL import ImageGrab
+            time.sleep(2)
+            img=ImageGrab.grab().convert("RGB")
+            img.thumbnail((1024,1024))
+            buf=io.BytesIO(); img.save(buf,format="JPEG",quality=70)
+            b64=base64.b64encode(buf.getvalue()).decode("utf-8")
+            pr="Отвечай строго на русском языке! Опиши, что изображено на этом скриншоте, и реши любую видимую на нём задачу или вопрос по шагам."
+            d=dict(model="meta-llama/llama-4-scout-17b-16e-instruct",messages=[dict(role="user",content=[dict(type="text",text=pr),dict(type="image_url",image_url=dict(url="data:image/jpeg;base64,"+b64))])],max_tokens=1200,temperature=0.2)
+            r=requests.post(GROQ_URL,headers=dict(Authorization="Bearer "+get_groq_key()),json=d,timeout=5)
+            ans=r.json()["choices"][0]["message"]["content"] if r.ok else "API "+str(r.status_code)+" "+r.text[:150]
+        except Exception:
+            try:
+                r2=requests.post(OLLAMA_URL,json=dict(model="llava",messages=[dict(role="user",content=pr,images=[b64])],stream=False),timeout=120)
+                ans=r2.json()["message"]["content"] if r2.ok else "Groq SSL сбой (выключи VPN) и Ollama не запущена"
+            except Exception as ex2: ans="Groq SSL сбой (попробуй без VPN) / Ollama: "+str(ex2)
+        try: save_screen_log("Ekran",ans)
+        except Exception: pass
+        try: speak_text_aloud(ans)
+        except Exception: pass
+        return ans
+    snap_now_btn.click(solve_screen_btn, outputs=[screen_log_md])
+
+    def solve_screen_btn():
+        try:
+            import time,io,base64,requests
+            from PIL import ImageGrab
+            time.sleep(2)
+            img=ImageGrab.grab().convert("RGB")
+            img.thumbnail((1024,1024))
+            buf=io.BytesIO(); img.save(buf,format="JPEG",quality=70)
+            b64=base64.b64encode(buf.getvalue()).decode("utf-8")
+            pr="Отвечай строго на русском языке! Опиши, что изображено на этом скриншоте, и реши любую видимую на нём задачу или вопрос по шагам."
+            d=dict(model="meta-llama/llama-4-scout-17b-16e-instruct",messages=[dict(role="user",content=[dict(type="text",text=pr),dict(type="image_url",image_url=dict(url="data:image/jpeg;base64,"+b64))])],max_tokens=1200,temperature=0.2)
+            r=requests.post(GROQ_URL,headers=dict(Authorization="Bearer "+get_groq_key()),json=d,timeout=5)
+            ans=r.json()["choices"][0]["message"]["content"] if r.ok else "API "+str(r.status_code)+" "+r.text[:150]
+        except Exception:
+            try:
+                r2=requests.post(OLLAMA_URL,json=dict(model="llava",messages=[dict(role="user",content=pr,images=[b64])],stream=False),timeout=120)
+                ans=r2.json()["message"]["content"] if r2.ok else "Groq SSL сбой (выключи VPN) и Ollama не запущена"
+            except Exception as ex2: ans="Groq SSL сбой (попробуй без VPN) / Ollama: "+str(ex2)
+        try: save_screen_log("Ekran",ans)
+        except Exception: pass
+        try: speak_text_aloud(ans)
+        except Exception: pass
+        return ans
+
 
     with gr.Row():
         model_dropdown=gr.Dropdown(choices=list(AVAILABLE_MODELS.keys()),value=DEFAULT_MODEL_LABEL,label="Модель / Совет ИИ",scale=4,interactive=True)
@@ -1472,54 +1566,34 @@ with gr.Blocks(title="Супер-ИИ Агент",theme=gr.themes.Base(primary_h
         return hist, db, audio_p
 
     def on_submit(message, current_id, db, selected_model, auto_tts, selected_skill="🧠 Авто-выбор навыка (Умный)"):
-        user_text = message.get("text", "").strip() if isinstance(message, dict) else str(message)
-        files = message.get("files", list()) if isinstance(message, dict) else list()
-
-        if auto_tts and user_text and "озвучь" not in user_text.lower():
-            turn_text = f"{user_text} (озвучь)"
-        else:
-            turn_text = user_text
-
-        if current_id not in db:
-            db[current_id] = {"title": "Новый диалог", "messages": list()}
-
-        hist = db[current_id]["messages"]
-        recognized_text, bot_reply, audio_path = process_turn(turn_text, files, hist, selected_model, selected_skill)
-
-        display_user = user_text if user_text else "📎 Прикреплённый файл"
-        if files:
-            display_user = f"🖼 [Файл прикреплён] {display_user}"
-
-        if db[current_id]["title"] == "Новый диалог" and display_user:
-            db[current_id]["title"] = display_user[:35] + ("..." if len(display_user) > 35 else "")
-
-        hist.append({"role": "user", "content": display_user})
-
-        if isinstance(bot_reply, list):
-            for idx, part in enumerate(bot_reply):
-                if isinstance(part, str) and idx == len(bot_reply) - 1:
-                    hist.append({"role": "assistant", "content": part + DISCLAIMER})
-                elif isinstance(part, str):
+        try:
+            user_text = message.get("text", "").strip() if isinstance(message, dict) else str(message)
+            raw_files = message.get("files", list()) if isinstance(message, dict) else list()
+            files = [f.get("path", "") if isinstance(f, dict) else str(f) for f in raw_files if f]
+            turn_text = f"{user_text} (озвучь)" if (auto_tts and user_text and "озвучь" not in user_text.lower()) else user_text
+            if current_id not in db:
+                db[current_id] = {"title": "Новый диалог", "messages": list()}
+            hist = db[current_id]["messages"]
+            _, bot_reply, audio_path = process_turn(turn_text, files, hist, selected_model, selected_skill)
+            display_user = f"🖼 [Файл] {user_text}" if files else (user_text or "📎 Файл")
+            if db[current_id]["title"] == "Новый диалог" and display_user:
+                db[current_id]["title"] = display_user[:35] + ("..." if len(display_user) > 35 else "")
+            hist.append({"role": "user", "content": display_user})
+            if isinstance(bot_reply, list):
+                for part in bot_reply:
                     hist.append({"role": "assistant", "content": part})
-                else:
-                    hist.append({"role": "assistant", "content": part})
-            if isinstance(bot_reply[-1], dict):
                 hist.append({"role": "assistant", "content": DISCLAIMER.strip()})
-        else:
-            hist.append({"role": "assistant", "content": str(bot_reply) + DISCLAIMER})
-
-        if auto_tts and not audio_path:
-            plain_reply = bot_reply[0] if isinstance(bot_reply, list) else bot_reply
-            speak_text_aloud(plain_reply)
-
-        save_chats(db)
-        return (
-            {"text": "", "files": list()},
-            hist,
-            db,
-            gr.update(choices=get_chat_choices(db), value=current_id),
-            audio_path
-        )
+            else:
+                hist.append({"role": "assistant", "content": str(bot_reply) + DISCLAIMER})
+            if auto_tts and not audio_path:
+                plain_r = bot_reply[0] if isinstance(bot_reply, list) else bot_reply
+                speak_text_aloud(plain_r)
+            save_chats(db)
+            return {"text": "", "files": list()}, hist, db, gr.update(choices=get_chat_choices(db), value=current_id), audio_path
+        except Exception as err:
+            if current_id not in db: db[current_id] = {"title": "Диалог", "messages": list()}
+            db[current_id]["messages"].append({"role": "assistant", "content": f"⚠️ Ошибка обработки: {err}"})
+            return {"text": "", "files": list()}, db[current_id]["messages"], db, gr.update(choices=get_chat_choices(db), value=current_id), None
 
     def on_select_chat(selected_id, db):
         if selected_id and selected_id in db:
@@ -1557,8 +1631,23 @@ with gr.Blocks(title="Супер-ИИ Агент",theme=gr.themes.Base(primary_h
     new_chat_btn.click(on_new_chat, inputs=[chats_state], outputs=[current_id_state, chatbot, chats_state, chat_selector])
     del_chat_btn.click(on_delete_chat, inputs=[current_id_state, chats_state], outputs=[current_id_state, chatbot, chats_state, chat_selector])
 
-    demo.load(None, js="""() => { if(document.getElementById('ai-splash')) return; let ov=document.createElement('div'); ov.id='ai-splash'; ov.style.cssText='position:fixed;inset:0;z-index:999999;background:radial-gradient(circle,#1e1a36 0%,#090910 100%);display:flex;flex-direction:column;align-items:center;justify-content:center;color:#fff;transition:opacity 0.8s ease;'; ov.innerHTML='<div style="font-size:64px;margin-bottom:16px;animation:pulse 1.5s infinite;">🧠</div><h1 style="font-size:28px;letter-spacing:3px;color:#38bdf8;">СУПЕР-ИИ АГЕНТ</h1><p style="color:#a1a1aa;font-size:15px;margin-top:10px;">Инициализация нейросетей и защиты ПК...</p><style>@keyframes pulse{0%,100%{transform:scale(1)}50%{transform:scale(1.15)}}</style>'; document.body.appendChild(ov); ov.onclick=()=>{ov.style.opacity='0';setTimeout(()=>ov.remove(),800);}; setTimeout(()=>{ov.style.opacity='0';setTimeout(()=>ov.remove(),800);},2800); }""")
+    font_slider.change(None,inputs=[font_slider],outputs=[],js="(fs)=>{let z=(fs/16);let c=document.getElementById('resizable-chat');if(c){c.style.zoom=z.toFixed(2);}document.querySelectorAll('span,label,button,p,textarea,input').forEach(el=>{if(!c||!c.contains(el)){el.style.setProperty('font-size',(fs-2)+'px','important');}});return [];}")
+    theme_dropdown.change(lambda th:lt+"style"+gt+THEMES_CSS.get(th,"")+lt+"/style"+gt,inputs=[theme_dropdown],outputs=[theme_html])
+    demo.load(None, js="""() => { if(document.getElementById('ai-splash')) return; let ov=document.createElement('div'); ov.id='ai-splash'; ov.style.cssText='position:fixed;inset:0;z-index:999999;background:radial-gradient(circle,#1e1a36 0%,#090910 100%);display:flex;flex-direction:column;align-items:center;justify-content:center;color:#fff;transition:opacity 0.8s ease;'; ov.innerHTML='<div style="font-size:64px;margin-bottom:16px;animation:pulse 1.5s infinite;">🧠</div><h1 style="font-size:28px;letter-spacing:3px;color:#38bdf8;">СУПЕР-ИИ АГЕНТ</h1><p style="color:#a1a1aa;font-size:15px;margin-top:10px;">Инициализация нейросетей и защиты ПК...</p><style>@keyframes pulse{0%,100%{transform:scale(1)}50%{transform:scale(1.15)}}</style>'; document.body.appendChild(ov); ov.onclick=()=>{ov.style.opacity='0';setTimeout(()=>ov.remove(),800);}; setTimeout(()=>{ov.style.opacity='0';setTimeout(()=>ov.remove(),800);},900); }""")
+
+def _preload_tts():
+    try:
+        global SILERO_MODEL
+        from silero_tts.silero_tts import SileroTTS
+        if SILERO_MODEL is None:
+            SILERO_MODEL = SileroTTS(model_id="v4_ru", language="ru", speaker="aidar", sample_rate=48000, device="cpu")
+    except Exception: pass
+threading.Thread(target=_preload_tts, daemon=True).start()
 
 if __name__ == "__main__":
+    import keyboard
+    keyboard.add_hotkey("f8", lambda: threading.Thread(target=on_f8_pressed, daemon=True).start())
+    keyboard.add_hotkey("ctrl+alt+s", lambda: threading.Thread(target=on_f8_pressed, daemon=True).start())
+    keyboard.add_hotkey("f4", lambda: threading.Thread(target=on_f8_pressed, daemon=True).start())
     demo.launch(share=False, inline=True)
 
