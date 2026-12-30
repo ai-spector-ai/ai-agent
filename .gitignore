@@ -1,0 +1,7 @@
+*.bak* 
+*.pt 
+*.wav 
+*.mp3 
+chats_db.json 
+__pycache__/ 
+.env
